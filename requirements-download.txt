@@ -1,0 +1,12 @@
+# Download stage (network access, Google Cloud, Earth Engine, GRIB decoding)
+numpy>=1.26
+pandas>=2.2
+requests>=2.32
+timezonefinder>=6.5
+google-auth>=2.35
+earthengine-api>=1.5
+xarray>=2025.1
+dask[array]>=2025.1
+zarr>=3.0
+obstore>=0.8
+eccodes>=2.38

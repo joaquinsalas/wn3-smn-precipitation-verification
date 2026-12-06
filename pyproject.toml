@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wn3smn"
+version = "1.0.0"
+description = "Station-based verification of WeatherNext 3 and GFS precipitation forecasts against SMN rain gauges in Mexico"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "pandas>=2.2", "matplotlib>=3.8"]
+
+[project.optional-dependencies]
+download = [
+    "requests>=2.32", "timezonefinder>=6.5", "google-auth>=2.35", "earthengine-api>=1.5",
+    "xarray>=2025.1", "dask[array]>=2025.1", "zarr>=3.0", "obstore>=0.8", "eccodes>=2.38",
+]
+maps = ["cartopy>=0.23"]
+test = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["wn3smn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

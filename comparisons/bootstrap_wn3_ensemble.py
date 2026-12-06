@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Initialization-block bootstrap intervals for the WN3 ensemble scores.
+
+Input: ``case_diagnostics.csv.gz`` from ``score_wn3_ensemble.py``. Complete
+initializations are resampled with replacement (all stations and the four
+horizons of a selected initialization stay together) and every metric is
+recomputed from summed sufficient statistics.
+
+Outputs: ``bootstrap_intervals.csv``, ``bootstrap_manifest.json`` and, with
+``--latex-output``, ``table_raw_bootstrap_ci.tex`` and the two-column layout
+``table_raw_bootstrap_ci_2col.tex`` used in the manuscript appendix.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # run without installation
+
+from wn3smn.cli import RESULTS_ROOT, positive_int, probability, run_main  # noqa: E402
+from wn3smn.constants import BOOTSTRAP_REPLICATES, CONFIDENCE_LEVEL, HORIZONS  # noqa: E402
+from wn3smn.bootstrap import block_weights, percentile_interval  # noqa: E402
+from wn3smn.io import atomic_json, atomic_to_csv, atomic_write_text, sha256_file, utc_now  # noqa: E402
+from wn3smn.latex import number  # noqa: E402
+
+STATISTICS = ("n_cases", "wis", "fair_crps", "error", "abs_error", "squared_error",
+              "covered_50", "covered_80", "spread_squared")
+METRICS = ("wis_mm", "fair_crps_mm", "mean_bias_mm", "mean_mae_mm", "mean_rmse_mm",
+           "central_50_coverage", "central_80_coverage", "ensemble_rms_spread_mm", "spread_skill_ratio")
+DISPLAY = {
+    "wis_mm": "WIS (mm)", "fair_crps_mm": "Fair CRPS (mm)", "mean_bias_mm": "Mean bias (mm)",
+    "mean_mae_mm": "Mean MAE (mm)", "mean_rmse_mm": "Mean RMSE (mm)",
+    "central_50_coverage": r"Central 50\% coverage", "central_80_coverage": r"Central 80\% coverage",
+    "ensemble_rms_spread_mm": "RMS spread (mm)", "spread_skill_ratio": "Spread--skill ratio",
+}
+GENERATOR = "comparisons/bootstrap_wn3_ensemble.py"
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--results-root", type=Path, default=RESULTS_ROOT / "wn3_ensemble",
+                        help="Directory with case_diagnostics.csv.gz.")
+    parser.add_argument("--latex-output", type=Path, default=None)
+    parser.add_argument("--replicates", type=positive_int, default=BOOTSTRAP_REPLICATES)
+    parser.add_argument("--confidence-level", type=probability, default=CONFIDENCE_LEVEL)
+    parser.add_argument("--seed", type=int, default=20261113)
+    return parser.parse_args(argv)
+
+
+def block_cube(frame):
+    """Blocks x horizons x sufficient statistics."""
+    import pandas as pd
+
+    work = pd.DataFrame({
+        "init_utc": frame["init_utc"].to_numpy(),
+        "nominal_horizon_h": frame["nominal_horizon_h"].to_numpy(int),
+        "n_cases": 1.0,
+        "wis": frame["wis_mm"].to_numpy(float),
+        "fair_crps": frame["fair_crps_mm"].to_numpy(float),
+    })
+    error = frame["ensemble_mean_mm"].to_numpy(float) - frame["observation_mm"].to_numpy(float)
+    work["error"], work["abs_error"], work["squared_error"] = error, np.abs(error), error**2
+    work["covered_50"] = frame["central_50_covered"].to_numpy(float)
+    work["covered_80"] = frame["central_80_covered"].to_numpy(float)
+    work["spread_squared"] = frame["ensemble_spread_mm"].to_numpy(float) ** 2
+    grouped = work.groupby(["init_utc", "nominal_horizon_h"], sort=True)[list(STATISTICS)].sum()
+    blocks = sorted(work["init_utc"].unique())
+    index = pd.MultiIndex.from_product([blocks, HORIZONS], names=["init_utc", "nominal_horizon_h"])
+    cube = grouped.reindex(index, fill_value=0.0).to_numpy(float).reshape(len(blocks), len(HORIZONS), len(STATISTICS))
+    return blocks, cube
+
+
+def metrics_from_totals(totals: np.ndarray) -> np.ndarray:
+    n = totals[..., 0]
+    if np.any(n <= 0):
+        raise ValueError("A resampled horizon has no cases")
+    rmse = np.sqrt(totals[..., 5] / n)
+    rms_spread = np.sqrt(totals[..., 8] / n)
+    ratio = np.divide(rms_spread, rmse, out=np.full_like(rmse, np.nan), where=rmse > 0)
+    return np.stack((totals[..., 1] / n, totals[..., 2] / n, totals[..., 3] / n, totals[..., 4] / n, rmse,
+                     totals[..., 6] / n, totals[..., 7] / n, rms_spread, ratio), axis=-1)
+
+
+def latex_tables(intervals, level: float, replicates: int) -> tuple[str, str]:
+    caption = (rf"\caption{{Equal-case raw-ensemble metrics with {100 * level:.0f}\% percentile "
+               rf"initialization-block bootstrap intervals from {replicates:,} replicates.}}")
+    rows = {(int(r.nominal_horizon_h), r.metric): r for r in intervals.itertuples(index=False)}
+
+    def cells(horizon, metric):
+        row = rows[(horizon, metric)]
+        return f"{number(row.point_estimate)} & {number(row.ci_lower)} & {number(row.ci_upper)}"
+
+    single = [f"% Generated by {GENERATOR}; do not edit.", r"\begin{table}[htbp]", r"\centering", caption,
+              r"\label{tab:raw-bootstrap-intervals}", r"\small", r"\begin{tabular}{@{}rlrrr@{}}", r"\toprule",
+              r"Horizon (h) & Metric & Estimate & Lower & Upper \\", r"\midrule"]
+    for position, horizon in enumerate(HORIZONS):
+        for index, metric in enumerate(METRICS):
+            lead = rf"\multirow{{{len(METRICS)}}}{{*}}{{{horizon}}}" if index == 0 else ""
+            single.append(f"{lead} & {DISPLAY[metric]} & {cells(horizon, metric)} \\\\")
+        if position < len(HORIZONS) - 1:
+            single.append(r"\addlinespace")
+    single += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+
+    double = [f"% Generated by {GENERATOR}; do not edit.", r"\begin{table}[htbp]", r"\centering", caption,
+              r"\label{tab:raw-bootstrap-intervals}", r"\small", r"\begin{adjustwidth}{-\extralength}{0cm}",
+              r"\centering", r"\begin{tabular}{@{}l crrr @{\hspace{1.5em}} crrr@{}}", r"\toprule",
+              r" & \multicolumn{4}{c}{24 and 48~h} & \multicolumn{4}{c}{72 and 96~h} \\",
+              r"\cmidrule(lr){2-5}\cmidrule(l){6-9}",
+              r"Metric & h & Estimate & Lower & Upper & h & Estimate & Lower & Upper \\", r"\midrule"]
+    for left, right in ((24, 72), (48, 96)):
+        for index, metric in enumerate(METRICS):
+            left_lead = rf"\multirow{{{len(METRICS)}}}{{*}}{{{left}}}" if index == 0 else ""
+            right_lead = rf"\multirow{{{len(METRICS)}}}{{*}}{{{right}}}" if index == 0 else ""
+            double.append(f"{DISPLAY[metric]} & {left_lead} & {cells(left, metric)} & "
+                          f"{right_lead} & {cells(right, metric)} \\\\")
+        if left == 24:
+            double.append(r"\addlinespace")
+    double += [r"\bottomrule", r"\end{tabular}", r"\end{adjustwidth}", r"\end{table}", ""]
+    return "\n".join(single), "\n".join(double)
+
+
+def main(argv=None) -> int:
+    import pandas as pd
+
+    args = parse_args(argv)
+    source = args.results_root / "case_diagnostics.csv.gz"
+    if not source.is_file():
+        raise FileNotFoundError(f"{source} not found; run score_wn3_ensemble.py first")
+    frame = pd.read_csv(source, dtype={"station_id": str})
+    if frame.groupby(["station_id", "observation_date"])["init_utc"].nunique().max() != 1:
+        raise ValueError("The horizons of a station-date must share one initialization")
+    blocks, cube = block_cube(frame)
+    weights = block_weights(len(blocks), args.replicates, args.seed)
+    point = metrics_from_totals(cube.sum(axis=0))
+    replicates = metrics_from_totals(np.einsum("rb,bhs->rhs", weights, cube, optimize=True))
+    records = []
+    for h_index, horizon in enumerate(HORIZONS):
+        for m_index, metric in enumerate(METRICS):
+            lower, upper = percentile_interval(replicates[:, h_index, m_index], args.confidence_level)
+            records.append({"aggregation": "micro_equal_case", "nominal_horizon_h": horizon, "metric": metric,
+                            "point_estimate": point[h_index, m_index], "ci_lower": lower, "ci_upper": upper,
+                            "confidence_level": args.confidence_level,
+                            "n_cases": int(cube[:, h_index, 0].sum()), "n_blocks": len(blocks),
+                            "n_replicates": args.replicates})
+    intervals = pd.DataFrame(records)
+    csv_path = atomic_to_csv(intervals, args.results_root / "bootstrap_intervals.csv")
+    outputs = {"csv": str(csv_path)}
+    if args.latex_output is not None:
+        single, double = latex_tables(intervals, args.confidence_level, args.replicates)
+        outputs["latex"] = str(atomic_write_text(args.latex_output / "table_raw_bootstrap_ci.tex", single))
+        outputs["latex_2col"] = str(atomic_write_text(args.latex_output / "table_raw_bootstrap_ci_2col.tex", double))
+    atomic_json(args.results_root / "bootstrap_manifest.json", {
+        "created_utc": utc_now(), "input": str(source.resolve()), "input_sha256": sha256_file(source),
+        "block_definition": "init_utc; all stations and four horizons resampled together",
+        "method": "nonparametric block bootstrap with replacement; percentile intervals",
+        "n_initialization_blocks": len(blocks), "n_replicates": args.replicates,
+        "confidence_level": args.confidence_level, "seed": args.seed, "outputs": outputs,
+    })
+    print(intervals.to_string(index=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_main(main))

@@ -1,0 +1,5 @@
+# Comparison stage (no network access)
+numpy>=1.26
+pandas>=2.2
+matplotlib>=3.8
+cartopy>=0.23   # station maps only; scripts accept --skip-maps
